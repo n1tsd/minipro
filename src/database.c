@@ -1993,7 +1993,8 @@ int get_algorithm(device_t *device, uint8_t model, const char *algo_path,
 	if (device->protocol_id != IC2_ALG_NONE) {
 		char algo_str[8];
 		snprintf(algo_str, sizeof(algo_str), "%02X", algo_number);
-		char *name = stpcpy(algorithm->name, entry);
+		strcpy(algorithm->name, entry);
+		char *name = algorithm->name + strlen(algorithm->name);
 
 		switch (device->protocol_id) {
 		/* Choose icsp algorithm for Atmel ATmega, ATtiny and AT90 */
