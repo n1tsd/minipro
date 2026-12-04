@@ -28,6 +28,10 @@
 #include "database.h"
 #include "minipro.h"
 #include "t48.h"
+
+#ifdef _WIN32
+#include <windows.h> /* Sleep() in t48_emmc_msleep() */
+#endif
 #include "bitbang.h"
 #include "usb.h"
 
@@ -58,6 +62,20 @@
 #define T48_AUTODETECT		 0x37
 #define T48_UNLOCK_TSOP48	 0x38
 #define T48_REQUEST_STATUS	 0x39
+
+/* eMMC (protocol_id 0x31) opcodes, absent from the generic flow */
+#define T48_EMMC_WRITE		 0x1F /* region write init (40B setup)     */
+#define T48_EMMC_CMD_TUNNEL	 0x27 /* eMMC CMD tunnel (CMD6 SWITCH...)  */
+#define T48_EMMC_BUS_MODE	 0x21 /* bus mode / clock select           */
+#define T48_EMMC_HW_INIT	 0x24 /* hardware init (sub 0xf0/0xe0/0xf1)*/
+#define T48_EMMC_PRESET		 0x3E /* timing preset setup               */
+
+/* eMMC helpers, implemented below (used by the generic entry points). */
+static int t48_emmc_bring_up(minipro_handle_t *handle);
+static int t48_emmc_read_block(minipro_handle_t *handle, data_set_t *ds);
+static int t48_emmc_write_block(minipro_handle_t *handle, data_set_t *ds);
+static int t48_emmc_erase_range(minipro_handle_t *handle, uint32_t start,
+				uint32_t end);
 
 #define T48_BOOTLOADER_WRITE	 0x3B
 #define T48_BOOTLOADER_ERASE	 0x3C
@@ -249,6 +267,12 @@ int t48_begin_transaction(minipro_handle_t *handle)
 	uint8_t ovc;
 	device_t *device = handle->device;
 
+	/* eMMC (protocol_id 0x31) replaces the generic BEGIN_TRANS handshake
+	 * with its own bring-up sequence; see the t48_emmc_* block above. */
+	if (!device->flags.custom_protocol &&
+	    device->protocol_id == IC2_ALG_EMMC)
+		return t48_emmc_bring_up(handle);
+
 	memset(msg, 0x00, sizeof(msg));
 	if (!handle->device->flags.custom_protocol) {
 		msg[0] = T48_BEGIN_TRANS;
@@ -354,6 +378,11 @@ int t48_read_block(minipro_handle_t *handle, data_set_t *ds)
 				     ds->size);
 	}
 
+	/* eMMC: fixed 16 KiB streaming chunks on EP2 (see t48_emmc_*). */
+	if (handle->device->protocol_id == IC2_ALG_EMMC &&
+	    ds->type == MP_CODE)
+		return t48_emmc_read_block(handle, ds);
+
 	uint8_t msg[64] = { 0 };
 	if (ds->type == MP_CODE) {
 		msg[0] = T48_READ_CODE;
@@ -381,6 +410,11 @@ int t48_write_block(minipro_handle_t *handle, data_set_t *ds)
 				      ds->size);
 	}
 
+	/* eMMC: 1 MiB announced batches of 16 KiB chunks on EP 0x02. */
+	if (handle->device->protocol_id == IC2_ALG_EMMC &&
+	    ds->type == MP_CODE)
+		return t48_emmc_write_block(handle, ds);
+
 	uint8_t msg[64] = { 0 };
 	if (ds->type == MP_CODE) {
 		msg[0] = T48_WRITE_CODE;
@@ -404,8 +438,477 @@ int t48_write_block(minipro_handle_t *handle, data_set_t *ds)
 	return EXIT_SUCCESS;
 }
 
+/*
+ * eMMC support (protocol_id 0x31).
+ *
+ * Reverse-engineered from official XGPro USB captures; cross-validated
+ * against two independent sources: the Xgecu-File-Manager (Python) RE of
+ * the same flow, and the sibling T76 firmware in t76.c, which shares the
+ * 0x27/0x46 CMD6 SWITCH tunnel and the 0x08 EXT_CSD reply (a 512-byte
+ * packet plus an 8-byte short packet on EP2, EXT_CSD starting at +8).
+ *
+ * Unlike the generic chip flow there is no regular BEGIN_TRANS handshake:
+ * after a small hardware-init dance the host sends a fixed 64-byte eMMC
+ * BEGIN (opcode 0x03 with protocol 0x31), an accept poll, a 0x21 bus-mode
+ * select, 0x05/0x06 register wake-ups, an 0x08 EXT_CSD read and a CMD6
+ * SWITCH to the target hardware partition. Data then streams as fixed
+ * 16 KiB chunks (32 sectors): reads as [16B header + 16368B data] followed
+ * by a 16-byte short packet on EP2; writes as [16B header + 16 KiB data]
+ * transfers on EP 0x02, announced per <=64-chunk (1 MiB) batch by a 40-byte
+ * 0x1F setup, with a 0x39 status poll for completion after each batch.
+ */
+#define T48_EMMC_CHUNK_BYTES	  16384 /* 32 sectors per streaming chunk */
+#define T48_EMMC_CHUNK_SECTORS	  32
+#define T48_EMMC_SYNC_CHUNKS	  64 /* write batch boundary: 1 MiB */
+#define T48_EMMC_ERASE_SECTORS	  131072 /* 64 MiB per erase command */
+
+/* eMMC BEGIN_TRANS template (XGPro capture). Byte 4/21 select 1.8 V VCCQ,
+ * byte 12/63 the bus width (0x54 = 4-bit, 0x51 = 1-bit). */
+static const uint8_t t48_emmc_cfg_template[64] = {
+	0x03, 0x31, 0x00, 0x00, 0x00, 0x05, 0xa1, 0x00,
+	0x20, 0x00, 0x00, 0x00, 0x54, 0x00, 0x20, 0x00,
+	0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0xe5, 0x10, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x38, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54,
+};
+
+/* Region read setup (opcode 0x0D): LBA at +4, chunk count at +16. */
+static const uint8_t t48_emmc_read_template[40] = {
+	0x0d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+	0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+	0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* Region write setup (opcode 0x1F): LBA at +4, sector size at +8, sectors
+ * per chunk at +12, chunk count at +16, bus width flag at +28. */
+static const uint8_t t48_emmc_write_template[40] = {
+	0x1f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+	0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+	0x20, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static void t48_emmc_msleep(unsigned ms)
+{
+#ifdef _WIN32
+	Sleep(ms);
+#else
+	usleep(ms * 1000);
+#endif
+}
+
+/* Bus width of the selected DB entry: the AUTOEMMC names encode it
+ * (..._1B_... / ..._4B_...). The 8-bit BGA100 and SD-adapter entries use
+ * a different (not yet reverse-engineered) bring-up. */
+static int t48_emmc_bus_width(minipro_handle_t *handle)
+{
+	const char *name = handle->device->name;
+	if (strstr(name, "_1B_"))
+		return 1;
+	if (strstr(name, "_4B_"))
+		return 4;
+	return 0;
+}
+
+static int t48_emmc_is_18v(minipro_handle_t *handle)
+{
+	return strstr(handle->device->name, "1.8V") != NULL;
+}
+
+/* CMD6 SWITCH through the 0x27 tunnel: EXT_CSD byte <index> := <value>
+ * (mode 3 = write byte, 2 = clear). */
+static int t48_emmc_cmd6(minipro_handle_t *handle, uint8_t index,
+			 uint8_t value, uint8_t mode)
+{
+	uint8_t cmd[8] = { T48_EMMC_CMD_TUNNEL, 0x46, 0x00, 0x00,
+			   0x00,	      value,    index,	  mode };
+	uint8_t rsp[8];
+
+	if (msg_send(handle->usb_handle, cmd, sizeof(cmd)) ||
+	    msg_recv(handle->usb_handle, rsp, sizeof(rsp)))
+		return EXIT_FAILURE;
+	if (rsp[0] != T48_EMMC_CMD_TUNNEL || rsp[1] != 0x00) {
+		fprintf(stderr, "eMMC CMD6 (index 0x%02x) failed: %02x %02x\n",
+			index, rsp[0], rsp[1]);
+		return EXIT_FAILURE;
+	}
+	t48_emmc_msleep(50);
+	return EXIT_SUCCESS;
+}
+
+static int t48_emmc_read_extcsd(minipro_handle_t *handle, uint8_t ext[512])
+{
+	uint8_t cmd[8] = { T48_READ_CFG, 0x48, 0x00, 0x02, 0, 0, 0, 0 };
+	uint8_t pkt[520];
+
+	if (msg_send(handle->usb_handle, cmd, sizeof(cmd)))
+		return EXIT_FAILURE;
+	/* 512-byte packet + 8-byte short packet; EXT_CSD starts at +8. */
+	if (raw_ep2_read(handle->usb_handle, pkt, sizeof(pkt)))
+		return EXIT_FAILURE;
+	memcpy(ext, pkt + 8, 512);
+	return EXIT_SUCCESS;
+}
+
+/* The CMD6 SWITCH arguments selecting each hardware partition
+ * (value for EXT_CSD[179] PARTITION_CONFIG, mode). */
+static int t48_emmc_select_partition(minipro_handle_t *handle)
+{
+	uint8_t value, mode;
+	switch (handle->cmdopts->emmc_partition) {
+	case EMMC_BOOT1:
+		value = 0x01;
+		mode = 0x03;
+		break;
+	case EMMC_BOOT2:
+		value = 0x02;
+		mode = 0x03;
+		break;
+	case EMMC_RPMB:
+		value = 0x03;
+		mode = 0x03;
+		break;
+	default:
+		value = 0x07;
+		mode = 0x02;
+		break;
+	}
+	return t48_emmc_cmd6(handle, 0xB3, value, mode);
+}
+
+static int t48_emmc_bring_up(minipro_handle_t *handle)
+{
+	device_t *device = handle->device;
+	uint8_t rsp[64];
+	uint8_t cfg[64];
+	int is_18v = t48_emmc_is_18v(handle);
+	int bus_width = t48_emmc_bus_width(handle);
+	int bus4;
+
+	if (!bus_width) {
+		fprintf(stderr,
+			"eMMC entry '%s' is not supported yet: use an AUTOEMMC *_1B_* or *_4B_* entry.\n",
+			device->name);
+		return EXIT_FAILURE;
+	}
+	bus4 = (bus_width == 4);
+
+	/* Hardware init dance (captured from XGPro). */
+	{
+		static const uint8_t init1[8] = { 0x24, 0xf0, 0x00, 0x00,
+						  0x01, 0x00, 0x00, 0x00 };
+		static const uint8_t init2[12] = { 0x24, 0xe0, 0x28, 0x00,
+						   0x00, 0x00, 0x00, 0x00,
+						   0x00, 0x00, 0x00, 0xe5 };
+		static const uint8_t init3[8] = { 0x24, 0xf1, 0x00, 0x00,
+						  0x00, 0x00, 0x00, 0x00 };
+		/* Standard timing preset, <= 20 MHz. */
+		static const uint8_t preset[8] = { T48_EMMC_PRESET, 0x01,
+						   0x30, 0x00, 0x27, 0x01,
+						   0x07, 0x00 };
+		if (msg_send(handle->usb_handle, (uint8_t *)init1,
+			     sizeof(init1)) ||
+		    msg_send(handle->usb_handle, (uint8_t *)init2,
+			     sizeof(init2)) ||
+		    msg_recv(handle->usb_handle, rsp, 40) ||
+		    msg_send(handle->usb_handle, (uint8_t *)init3,
+			     sizeof(init3)) ||
+		    msg_send(handle->usb_handle, (uint8_t *)preset,
+			     sizeof(preset)) ||
+		    msg_recv(handle->usb_handle, rsp, 16))
+			return EXIT_FAILURE;
+	}
+
+	/* eMMC BEGIN_TRANS: captured template patched for voltage and bus
+	 * width. */
+	memcpy(cfg, t48_emmc_cfg_template, sizeof(cfg));
+	cfg[4] = cfg[21] = is_18v ? 0x01 : 0x00;
+	cfg[12] = cfg[63] = bus4 ? 0x54 : 0x51;
+	if (msg_send(handle->usb_handle, cfg, sizeof(cfg)))
+		return EXIT_FAILURE;
+
+	/* Accept poll (0x39 echoing the config header). */
+	{
+		uint8_t acc[8] = { T48_REQUEST_STATUS, 0x31, 0x00, 0x00,
+				   is_18v ? 0x01 : 0x00,
+				   0x05,	      0xa1,	 0x00 };
+		if (msg_send(handle->usb_handle, acc, sizeof(acc)) ||
+		    msg_recv(handle->usb_handle, rsp, 32))
+			return EXIT_FAILURE;
+	}
+
+	/* Bus mode at the conservative 8 MHz (selector 0x00). Slow chips can
+	 * take seconds to answer, hence the extended pipe timeout. */
+	{
+		uint8_t bm[8] = { T48_EMMC_BUS_MODE, 0x00, 0, 0, 0, 0, 0, 0 };
+		usb_set_pipe_timeout(handle->usb_handle, 0x81, 30000);
+		int rc = msg_send(handle->usb_handle, bm, sizeof(bm)) ||
+			 msg_recv(handle->usb_handle, rsp, 8);
+		usb_set_pipe_timeout(handle->usb_handle, 0x81, 5000);
+		if (rc)
+			return EXIT_FAILURE;
+		if (rsp[0] != T48_EMMC_BUS_MODE || rsp[1] != 0x00) {
+			fprintf(stderr,
+				"eMMC init failed (0x21 status %02x %02x)\n",
+				rsp[0], rsp[1]);
+			return EXIT_FAILURE;
+		}
+	}
+	t48_emmc_msleep(100);
+
+	/* Wake the chip and read CID / CSD. */
+	{
+		uint8_t wake[8] = { T48_READID, 0x00, 0, 0, 0, 0, 0, 0 };
+		if (msg_send(handle->usb_handle, wake, sizeof(wake)) ||
+		    msg_recv(handle->usb_handle, rsp, 32))
+			return EXIT_FAILURE;
+		if (rsp[0] != 0x07 || rsp[1] != 0x00) {
+			fprintf(stderr,
+				"No eMMC response (CID status %02x %02x). Check power and wiring.\n",
+				rsp[0], rsp[1]);
+			return EXIT_FAILURE;
+		}
+		wake[0] = T48_READ_USER;
+		if (msg_send(handle->usb_handle, wake, sizeof(wake)) ||
+		    msg_recv(handle->usb_handle, rsp, 24))
+			return EXIT_FAILURE;
+		if (rsp[0] != T48_READ_USER || rsp[1] != 0x00) {
+			fprintf(stderr,
+				"eMMC CSD read failed (%02x %02x)\n",
+				rsp[0], rsp[1]);
+			return EXIT_FAILURE;
+		}
+	}
+
+	/* EXT_CSD: capacity for the selected partition. */
+	{
+		uint8_t ext[512];
+		uint32_t sec;
+		uint8_t boot_mult, rpmb_mult;
+		if (t48_emmc_read_extcsd(handle, ext))
+			return EXIT_FAILURE;
+		sec = ext[212] | (ext[213] << 8) | (ext[214] << 16) |
+		      ((uint32_t)ext[215] << 24);
+		boot_mult = ext[226];
+		rpmb_mult = ext[168];
+		switch (handle->cmdopts->emmc_partition) {
+		case EMMC_BOOT1:
+		case EMMC_BOOT2:
+			handle->emmc_capacity =
+				(uint64_t)boot_mult * 128 * 1024;
+			break;
+		case EMMC_RPMB:
+			handle->emmc_capacity =
+				(uint64_t)rpmb_mult * 128 * 1024;
+			break;
+		default:
+			if (!sec) {
+				fprintf(stderr,
+					"eMMC reports zero capacity.\n");
+				return EXIT_FAILURE;
+			}
+			handle->emmc_capacity = (uint64_t)sec * 512;
+			break;
+		}
+		fprintf(stderr, "eMMC %s partition capacity: %llu MiB\n",
+			handle->cmdopts->emmc_partition == EMMC_BOOT1 ?
+				"boot1" :
+			handle->cmdopts->emmc_partition == EMMC_BOOT2 ?
+				"boot2" :
+			handle->cmdopts->emmc_partition == EMMC_RPMB ?
+				"rpmb" :
+				"user",
+			(unsigned long long)(handle->emmc_capacity >> 20));
+	}
+
+	/* Switch the bus to the target partition. */
+	return t48_emmc_select_partition(handle);
+}
+
+/* Poll the 0x27/0x4d erase status until the chip reports ready. */
+static int t48_emmc_erase_wait_ready(minipro_handle_t *handle)
+{
+	static const uint8_t poll[8] = { T48_EMMC_CMD_TUNNEL, 0x4d, 0x01,
+					 0x00,	       0x00,  0x00,
+					 0x01,	       0x00 };
+	uint8_t st[8];
+	int i;
+
+	for (i = 0; i < 200; i++) { /* 10 s */
+		if (msg_send(handle->usb_handle, (uint8_t *)poll,
+			     sizeof(poll)) ||
+		    msg_recv(handle->usb_handle, st, sizeof(st)))
+			return 0;
+		if (st[5] == 0x09 && st[6] == 0x00)
+			return 1;
+		t48_emmc_msleep(50);
+	}
+	return 0;
+}
+
+/* Erase an LBA range [start, end) in 64 MiB commands. */
+static int t48_emmc_erase_range(minipro_handle_t *handle, uint32_t start,
+				uint32_t end)
+{
+	uint32_t total = end - start, done = 0;
+
+	while (done < total) {
+		uint32_t n = total - done;
+		uint8_t cmd[16] = { T48_ERASE, 0x00, 0x00, 0x00 };
+		if (n > T48_EMMC_ERASE_SECTORS)
+			n = T48_EMMC_ERASE_SECTORS;
+		format_int(&cmd[4], start + done, 4, MP_LITTLE_ENDIAN);
+		format_int(&cmd[8], start + done + n, 4, MP_LITTLE_ENDIAN);
+		if (msg_send(handle->usb_handle, cmd, sizeof(cmd)))
+			return EXIT_FAILURE;
+		if (!t48_emmc_erase_wait_ready(handle)) {
+			fprintf(stderr,
+				"\neMMC erase timed out at LBA %u.\n",
+				start + done);
+			return EXIT_FAILURE;
+		}
+		done += n;
+		fprintf(stderr, "Erasing eMMC... %u%%\r",
+			done * 100 / total);
+	}
+	fprintf(stderr, "Erasing eMMC... done    \n");
+	return EXIT_SUCCESS;
+}
+
+/* Wait for the firmware to finish programming an announced write batch
+ * (0x39 poll until the status word reports ready). */
+static int t48_emmc_wait_write(minipro_handle_t *handle)
+{
+	uint8_t st[64];
+	int i;
+
+	for (i = 0; i < 50; i++) { /* 1 s */
+		memset(st, 0x00, 8);
+		st[0] = T48_REQUEST_STATUS;
+		if (msg_send(handle->usb_handle, st, 8) ||
+		    msg_recv(handle->usb_handle, st, sizeof(st)))
+			return EXIT_FAILURE;
+		if (st[9] == 0x09)
+			return EXIT_SUCCESS;
+		t48_emmc_msleep(20);
+	}
+	fprintf(stderr, "\neMMC write completion timeout.\n");
+	return EXIT_FAILURE;
+}
+
+/* T48 eMMC read streaming state (one announced region per action). */
+static uint32_t t48_emmc_r_chunks_left;
+
+static int t48_emmc_read_block(minipro_handle_t *handle, data_set_t *ds)
+{
+	uint8_t raw[T48_EMMC_CHUNK_BYTES];
+	uint8_t tail[16];
+
+	if (ds->init) {
+		uint8_t setup[40];
+		memcpy(setup, t48_emmc_read_template, sizeof(setup));
+		format_int(&setup[4], ds->address, 4, MP_LITTLE_ENDIAN);
+		format_int(&setup[16], ds->block_count, 4,
+			   MP_LITTLE_ENDIAN);
+		if (msg_send(handle->usb_handle, setup, sizeof(setup)))
+			return EXIT_FAILURE;
+		t48_emmc_r_chunks_left = ds->block_count;
+	}
+
+	/* One chunk on the wire: [16B header + 16368B data] then a 16-byte
+	 * short packet, both on EP2. */
+	if (raw_ep2_read(handle->usb_handle, raw, sizeof(raw)) ||
+	    raw_ep2_read(handle->usb_handle, tail, sizeof(tail)))
+		return EXIT_FAILURE;
+	memcpy(ds->data, raw + 16, T48_EMMC_CHUNK_BYTES - 16);
+	memcpy(ds->data + T48_EMMC_CHUNK_BYTES - 16, tail, sizeof(tail));
+	if (t48_emmc_r_chunks_left)
+		t48_emmc_r_chunks_left--;
+	return EXIT_SUCCESS;
+}
+
+/* T48 eMMC write batching state: chunks are announced and committed in
+ * <= 64-chunk (1 MiB) batches. */
+static uint32_t t48_emmc_w_total, t48_emmc_w_done, t48_emmc_w_batch_size,
+	t48_emmc_w_batch_left;
+
+static int t48_emmc_write_block(minipro_handle_t *handle, data_set_t *ds)
+{
+	static uint8_t pkt[16 + T48_EMMC_CHUNK_BYTES];
+	uint8_t *hdr = pkt;
+	uint8_t *data = pkt + 16;
+	uint32_t idx_in_batch;
+
+	if (handle->cmdopts->emmc_partition == EMMC_RPMB) {
+		fprintf(stderr,
+			"RPMB writes require authentication and are not supported.\n");
+		return EXIT_FAILURE;
+	}
+
+	if (ds->init) {
+		t48_emmc_w_total = ds->block_count;
+		t48_emmc_w_done = 0;
+		t48_emmc_w_batch_left = 0;
+	}
+
+	if (!t48_emmc_w_batch_left) {
+		uint8_t setup[40];
+		uint32_t n = t48_emmc_w_total - t48_emmc_w_done;
+		if (n > T48_EMMC_SYNC_CHUNKS)
+			n = T48_EMMC_SYNC_CHUNKS;
+		memcpy(setup, t48_emmc_write_template, sizeof(setup));
+		format_int(&setup[4], ds->address, 4, MP_LITTLE_ENDIAN);
+		format_int(&setup[8], 512, 4, MP_LITTLE_ENDIAN);
+		format_int(&setup[12], T48_EMMC_CHUNK_SECTORS, 4,
+			   MP_LITTLE_ENDIAN);
+		format_int(&setup[16], n, 4, MP_LITTLE_ENDIAN);
+		format_int(&setup[28],
+			   t48_emmc_bus_width(handle) == 4 ? 4 : 1, 4,
+			   MP_LITTLE_ENDIAN);
+		if (msg_send(handle->usb_handle, setup, sizeof(setup)))
+			return EXIT_FAILURE;
+		t48_emmc_w_batch_left = n;
+		t48_emmc_w_batch_size = n;
+	}
+	idx_in_batch = t48_emmc_w_batch_size - t48_emmc_w_batch_left;
+
+	/* Chunk header: LBA, sector size, sectors per chunk. */
+	memset(hdr, 0x00, 16);
+	hdr[2] = (idx_in_batch % 2 == 0) ? 0x10 : 0x00;
+	format_int(&hdr[4], ds->address, 4, MP_LITTLE_ENDIAN);
+	format_int(&hdr[8], 512, 4, MP_LITTLE_ENDIAN);
+	format_int(&hdr[12], T48_EMMC_CHUNK_SECTORS, 4, MP_LITTLE_ENDIAN);
+
+	/* The wire format is fixed 16 KiB chunks; pad a short final block
+	 * with the erased value. */
+	if (ds->size < T48_EMMC_CHUNK_BYTES) {
+		memcpy(data, ds->data, ds->size);
+		memset(data + ds->size, 0xFF,
+		       T48_EMMC_CHUNK_BYTES - ds->size);
+	} else {
+		memcpy(data, ds->data, T48_EMMC_CHUNK_BYTES);
+	}
+	if (raw_ep2_write(handle->usb_handle, pkt, sizeof(pkt)))
+		return EXIT_FAILURE;
+
+	t48_emmc_w_done++;
+	t48_emmc_w_batch_left--;
+	if (!t48_emmc_w_batch_left) {
+		/* Batch complete: wait for the firmware to commit it. */
+		if (t48_emmc_wait_write(handle))
+			return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 int t48_read_fuses(minipro_handle_t *handle, uint8_t type,
-			   size_t length, uint8_t items_count, uint8_t *buffer)
+		   size_t length, uint8_t items_count, uint8_t *buffer)
 {
 	if (handle->device->flags.custom_protocol) {
 		return bb_read_fuses(handle, type, length, items_count, buffer);
@@ -519,6 +1022,19 @@ int t48_erase(minipro_handle_t *handle, uint8_t num_fuses, uint8_t pld)
 	if (handle->device->flags.custom_protocol) {
 		return bb_erase(handle);
 	}
+
+	/* eMMC: LBA-range erase of the whole selected partition. */
+	if (handle->device->protocol_id == IC2_ALG_EMMC) {
+		if (!handle->emmc_capacity) {
+			fprintf(stderr,
+				"eMMC capacity unknown (bring-up failed?).\n");
+			return EXIT_FAILURE;
+		}
+		return t48_emmc_erase_range(handle, 0,
+					    (uint32_t)(handle->emmc_capacity >>
+						       9));
+	}
+
 	uint8_t msg[64];
 	memset(msg, 0, sizeof(msg));
 	msg[0] = T48_ERASE;

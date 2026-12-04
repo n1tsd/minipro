@@ -793,7 +793,7 @@ void parse_cmdline(int argc, char **argv, cmdopts_t *cmdopts)
 		case 6:
 			cmdopts->algo_path = optarg; /* Custom algorithm.xml */
 			break;
-		case 7: /* --partition (T76 eMMC): user/boot1/boot2/rpmb */
+		case 7: /* --partition (T76/T48 eMMC): user/boot1/boot2/rpmb */
 			if (!strcasecmp(optarg, "user"))
 				cmdopts->emmc_partition = EMMC_USER;
 			else if (!strcasecmp(optarg, "boot1"))
@@ -1379,6 +1379,14 @@ int read_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		ds.block_count = (size + ds.size - 1) / ds.size;
 	}
 
+	/* eMMC (T48): fixed 16 KiB streaming chunks (32 sectors); the last
+	 * block is shrunk below so the destination buffer is not overrun. */
+	if (handle->version == MP_T48 && type == MP_CODE &&
+	    handle->device->protocol_id == IC2_ALG_EMMC) {
+		ds.size = 0x4000;
+		ds.block_count = (size + ds.size - 1) / ds.size;
+	}
+
 	/* Some controllers have data memory (eeprom) mapped to a
 	 * different address than 0 in programming mode. For ex. AT89S8252 */
 	uint32_t offset = handle->device->flags.has_data_offset ?
@@ -1401,12 +1409,20 @@ int read_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		/* eMMC addresses by 512-byte LBA, not byte. A byte address would
 		 * overflow uint32 past 4 GiB; the sector index fits (a 2 TiB part
 		 * is still only 0xFFFFFFFF sectors). */
-		if (handle->version == MP_T76 && type == MP_CODE &&
+		if ((handle->version == MP_T76 || handle->version == MP_T48) &&
+		    type == MP_CODE &&
 		    handle->device->protocol_id == IC2_ALG_EMMC)
 			ds.address = (uint32_t)((uint64_t)i * (ds.size >> 9));
 
 		if (minipro_read_block(handle, &ds))
 			return EXIT_FAILURE;
+
+		/* eMMC (T48): shrink the final partial chunk (the wire always
+		 * delivers a full 16 KiB chunk) before advancing the buffer. */
+		if (handle->version == MP_T48 && type == MP_CODE &&
+		    handle->device->protocol_id == IC2_ALG_EMMC &&
+		    (i + 1) * ds.size > size)
+			ds.size = size % ds.size;
 
 		ds.data += ds.size;
 		ds.init = 0;
@@ -1414,8 +1430,12 @@ int read_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		/* Report progress */
 		progress_status(NULL, i * 100 / ds.block_count, 0);
 
-		/* T76 doesn't support calling get_ovc_status while read/write */
-		if (handle->version != MP_T76) {
+		/* T76 doesn't support calling get_ovc_status while read/write;
+		 * the T48 eMMC stream must not be interleaved with 0x39 polls
+		 * either. */
+		if (handle->version != MP_T76 &&
+		    !(handle->version == MP_T48 &&
+		      handle->device->protocol_id == IC2_ALG_EMMC)) {
 			uint8_t ovc = 0;
 			if (minipro_get_ovc_status(handle, NULL, &ovc))
 				return EXIT_FAILURE;
@@ -1478,6 +1498,14 @@ int write_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		ds.block_count = (size + ds.size - 1) / ds.size;
 	}
 
+	/* eMMC (T48): 16 KiB chunks in announced 1 MiB batches; a short final
+	 * block is padded with 0xFF by the driver. */
+	if (handle->version == MP_T48 && type == MP_CODE &&
+	    handle->device->protocol_id == IC2_ALG_EMMC) {
+		ds.size = 0x4000;
+		ds.block_count = (size + ds.size - 1) / ds.size;
+	}
+
 	minipro_status_t status;
 
 	/* Some controllers have data memory (eeprom) mapped to a
@@ -1508,7 +1536,8 @@ int write_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		/* eMMC: address by 512-byte LBA (sector index), not byte — fits
 		 * uint32 at multi-GiB capacities. Computed from the full chunk
 		 * before any last-block shrink below. */
-		if (handle->version == MP_T76 && type == MP_CODE &&
+		if ((handle->version == MP_T76 || handle->version == MP_T48) &&
+		    type == MP_CODE &&
 		    handle->device->protocol_id == IC2_ALG_EMMC)
 			ds.address = (uint32_t)((uint64_t)i * (ds.size >> 9));
 
@@ -1516,8 +1545,12 @@ int write_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		if ((i + 1) * ds.size > size)
 			ds.size = size % ds.size;
 
-		/* Check blank skip is enabled */
+		/* Check blank skip is enabled. Disabled for the T48 eMMC
+		 * stream: the firmware expects the announced chunks to arrive
+		 * contiguously, and a skipped chunk would desync the batch. */
 		uint8_t skip_write = handle->cmdopts->blank_skip &&
+			!(handle->version == MP_T48 &&
+			  handle->device->protocol_id == IC2_ALG_EMMC) &&
 			is_block_blank(handle, &ds);
 
 		if (!skip_write) {
@@ -1531,8 +1564,12 @@ int write_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		/* Report progress */
 		progress_status(NULL, i * 100 / ds.block_count, 0);
 
-		/* T76 doesn't support calling get_ovc_status while read/write */
-		if (handle->version != MP_T76) {
+		/* T76 doesn't support calling get_ovc_status while read/write;
+		 * the T48 eMMC stream must not be interleaved with 0x39 polls
+		 * either. */
+		if (handle->version != MP_T76 &&
+		    !(handle->version == MP_T48 &&
+		      handle->device->protocol_id == IC2_ALG_EMMC)) {
 			uint8_t ovc = 0;
 			if (minipro_get_ovc_status(handle, &status, &ovc))
 				return EXIT_FAILURE;
@@ -2980,7 +3017,7 @@ int verify_fuses(minipro_handle_t *handle, fuse_decl_t *fuses)
  * EXT_CSD read hasn't run or returned 0. */
 static size_t t76_code_size(minipro_handle_t *handle)
 {
-	if (handle->version == MP_T76 &&
+	if ((handle->version == MP_T76 || handle->version == MP_T48) &&
 	    handle->device->protocol_id == IC2_ALG_EMMC && handle->emmc_capacity)
 		return (size_t)handle->emmc_capacity;
 	return handle->device->code_memory_size;

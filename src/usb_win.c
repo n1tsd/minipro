@@ -298,6 +298,38 @@ int read_payload2(void *handle, uint8_t *buffer, size_t length, size_t limit)
  ************************************
  */
 
+/* Single-endpoint bulk read on EP 0x82. Unlike read_payload2 this does no
+ * EP2/EP3 interlacing and no 64-byte minimum padding: the T48 eMMC firmware
+ * streams plain sequential packets, each chunk terminated by a 16-byte
+ * short packet, so a plain WinUsb_ReadPipe returns exactly one chunk. */
+int raw_ep2_read(void *handle, uint8_t *buffer, size_t length)
+{
+	return usb_read(handle, buffer, length, USB_ENDPOINT_IN | 0x02);
+}
+
+/* Single-endpoint bulk write on EP 0x02 (T48 eMMC chunk packets:
+ * 16-byte header + 16 KiB data sent as one transfer). */
+int raw_ep2_write(void *handle, uint8_t *buffer, size_t length)
+{
+	return usb_write(handle, buffer, length, USB_ENDPOINT_OUT | 0x02);
+}
+
+/* Per-pipe transfer timeout (PIPE_TRANSFER_TIMEOUT policy, milliseconds).
+ * Used to extend the command pipe timeout for slow eMMC initialization. */
+int usb_set_pipe_timeout(void *handle, uint8_t endpoint, uint32_t ms)
+{
+	usb_handle_t *h = handle;
+	ULONG timeout = ms;
+
+	if (!h->InterfaceHandle)
+		return EXIT_FAILURE;
+	if (!WinUsb_SetPipePolicy(h->InterfaceHandle, endpoint,
+				  PIPE_TRANSFER_TIMEOUT, sizeof(timeout),
+				  &timeout))
+		return EXIT_FAILURE;
+	return EXIT_SUCCESS;
+}
+
 /* Transferr payload asynchronously */
 static int payload_transfer(void *handle, uint8_t direction,
 			    uint8_t *ep2_buffer, size_t ep2_length,

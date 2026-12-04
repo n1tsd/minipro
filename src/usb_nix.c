@@ -451,3 +451,37 @@ int status_recv(void *usb_handle, uint8_t *buffer, size_t size)
 	return msg_transfer(usb_handle, buffer, size, LIBUSB_ENDPOINT_IN, 0x03,
 			    &bytes_transferred, MP_USBTIMEOUT);
 }
+
+/* Single-endpoint bulk read on EP 0x82. Unlike read_payload2 this does no
+ * EP2/EP3 interlacing and no 64-byte minimum padding: the T48 eMMC firmware
+ * streams plain sequential packets, each chunk terminated by a 16-byte
+ * short packet, so one libusb bulk transfer returns exactly one chunk. */
+int raw_ep2_read(void *usb_handle, uint8_t *buffer, size_t length)
+{
+	int bytes_transferred;
+	return msg_transfer(usb_handle, buffer, length, LIBUSB_ENDPOINT_IN,
+			    0x02, &bytes_transferred, MP_USB_READ_TIMEOUT) ?
+			       EXIT_FAILURE :
+			       EXIT_SUCCESS;
+}
+
+/* Single-endpoint bulk write on EP 0x02 (T48 eMMC chunk packets:
+ * 16-byte header + 16 KiB data sent as one transfer). */
+int raw_ep2_write(void *usb_handle, uint8_t *buffer, size_t length)
+{
+	int bytes_transferred;
+	return msg_transfer(usb_handle, buffer, length, LIBUSB_ENDPOINT_OUT,
+			    0x02, &bytes_transferred, MP_USBTIMEOUT) ?
+		       EXIT_FAILURE :
+		       EXIT_SUCCESS;
+}
+
+/* Per-pipe transfer timeout. On the libusb backend every transfer already
+ * passes its own timeout, so there is nothing persistent to configure. */
+int usb_set_pipe_timeout(void *usb_handle, uint8_t endpoint, uint32_t ms)
+{
+	(void)usb_handle;
+	(void)endpoint;
+	(void)ms;
+	return EXIT_SUCCESS;
+}

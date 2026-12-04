@@ -37,4 +37,12 @@ static inline int read_payload(void *handle, uint8_t *buffer, size_t length)
 {
 	return read_payload2(handle, buffer, length, 64);
 }
+
+/* Single-endpoint bulk transfers without the EP2/EP3 interlacing or the
+ * 64-byte padding of the payload helpers. Used by the T48 eMMC streaming
+ * mode, where the firmware sends plain sequential 512-byte packets on EP2
+ * terminated by a 16-byte short packet per chunk. */
+int raw_ep2_read(void *handle, uint8_t *buffer, size_t length);
+int raw_ep2_write(void *handle, uint8_t *buffer, size_t length);
+int usb_set_pipe_timeout(void *handle, uint8_t endpoint, uint32_t ms);
 #endif
