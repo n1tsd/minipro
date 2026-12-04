@@ -3127,6 +3127,36 @@ static int is_t48_emmc(minipro_handle_t *handle)
 
 #define T48_EMMC_STREAM_CHUNK 0x800000 /* 8 MiB, multiple of 16 KiB */
 
+/* Stream n bytes of the CODE page at byte offset <off> (LBA = off/512)
+ * into/from buffer, one 16 KiB block per minipro_read/write_block call.
+ * This deliberately bypasses read_page_ram/write_page_ram: those always
+ * start their block addresses at zero (they are single-shot for the
+ * whole device), so calling them per chunk made every 8 MiB chunk land
+ * on LBA 0; they also restart the progress bar per call, flooding the
+ * terminal. */
+static int t48_emmc_rw_chunk(minipro_handle_t *handle, uint8_t *buffer,
+			     size_t n, uint32_t base_lba, int write)
+{
+	data_set_t ds = { .data = buffer,
+			  .type = MP_CODE,
+			  .size = 0x4000,
+			  .init = 1,
+			  .address = base_lba };
+
+	ds.block_count = (n + ds.size - 1) / ds.size;
+	for (size_t i = 0; i < ds.block_count; i++) {
+		ds.address = base_lba + (uint32_t)(i * (ds.size >> 9));
+		if ((i + 1) * ds.size > n)
+			ds.size = n % ds.size; /* final partial block */
+		if (write ? minipro_write_block(handle, &ds) :
+			    minipro_read_block(handle, &ds))
+			return EXIT_FAILURE;
+		ds.data += ds.size;
+		ds.init = 0;
+	}
+	return EXIT_SUCCESS;
+}
+
 /* -r: chip -> file (raw BIN only). */
 static int t48_emmc_stream_read(minipro_handle_t *handle)
 {
@@ -3153,7 +3183,8 @@ static int t48_emmc_stream_read(minipro_handle_t *handle)
 	progress_status("Reading Code...  ", -1, 0);
 	while (done < size) {
 		size_t n = MIN(T48_EMMC_STREAM_CHUNK, size - done);
-		if (read_page_ram(handle, buffer, MP_CODE, n) ||
+		if (t48_emmc_rw_chunk(handle, buffer, n,
+				      (uint32_t)(done >> 9), 0) ||
 		    fwrite(buffer, 1, n, file) != n) {
 			fprintf(stderr, "\nRead/Write error at offset %zu.\n",
 				done);
@@ -3219,7 +3250,8 @@ static int t48_emmc_stream_verify(minipro_handle_t *handle)
 			-1, 0);
 	while (done < size) {
 		size_t n = MIN(T48_EMMC_STREAM_CHUNK, size - done), i;
-		if (read_page_ram(handle, cbuf, MP_CODE, n)) {
+		if (t48_emmc_rw_chunk(handle, cbuf, n,
+				      (uint32_t)(done >> 9), 0)) {
 			free(cbuf);
 			free(fbuf);
 			if (file)
@@ -3349,7 +3381,8 @@ static int t48_emmc_stream_write(minipro_handle_t *handle)
 			return EXIT_FAILURE;
 		}
 		done += br;
-		if (write_page_ram(handle, buffer, MP_CODE, br)) {
+		if (t48_emmc_rw_chunk(handle, buffer, br,
+				      (uint32_t)((done - br) >> 9), 1)) {
 			free(buffer);
 			fclose(file);
 			return EXIT_FAILURE;
