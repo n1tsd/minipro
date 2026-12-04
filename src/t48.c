@@ -777,6 +777,19 @@ static int t48_emmc_bring_up(minipro_handle_t *handle)
 			(unsigned long long)(handle->emmc_capacity >> 20));
 	}
 
+	/* -o size_mb=<MiB>: limit read/write/verify/erase to the first
+	 * N MiB of the selected partition. */
+	if (handle->cmdopts->emmc_size_mb) {
+		uint64_t limit = (uint64_t)handle->cmdopts->emmc_size_mb *
+				 1024 * 1024;
+		if (limit < handle->emmc_capacity) {
+			handle->emmc_capacity = limit;
+			fprintf(stderr,
+				"eMMC: limiting operations to the first %u MiB (-o size_mb).\n",
+				handle->cmdopts->emmc_size_mb);
+		}
+	}
+
 	/* Switch the bus to the target partition. */
 	return t48_emmc_select_partition(handle);
 }

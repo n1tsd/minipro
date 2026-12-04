@@ -310,6 +310,9 @@ typedef struct cmdopts_s {
 	} emmc_partition;
 	/* T48 eMMC one-shot EXT_CSD byte write (-o extcsd=<index>:<value>). */
 	uint8_t emmc_extcsd_set;
+	/* T48 eMMC: limit all operations to the first N MiB of the selected
+	 * partition (-o size_mb=<MiB>; 0 = whole partition). */
+	uint32_t emmc_size_mb;
 	uint16_t emmc_extcsd_index;
 	uint8_t emmc_extcsd_value;
 	uint8_t no_erase;

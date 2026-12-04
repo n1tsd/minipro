@@ -194,6 +194,11 @@ readback (one-shot; the command exits afterwards). Useful e.g. for
 EXT_CSD[179] PARTITION_CONFIG / BOOT_PARTITION_ENABLE. Indices are
 limited to 0..255 (CMD6 byte mode); values 0..255. Both accept decimal
 or 0x-prefixed hexadecimal.
+.TP
+.B -o size_mb=<MiB>,  --size_mb <MiB>
+Limit all eMMC operations (read/write/verify/erase/blank check) on a
+T48 to the first N MiB of the selected hardware partition. 0 or unset
+means the whole partition.
 .RE
 
 .TP

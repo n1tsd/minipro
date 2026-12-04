@@ -63,6 +63,7 @@ static struct option long_options[] = {
 	{ "spi_clock", required_argument, NULL, 2 },
 	{ "address", required_argument, NULL, 2 },
 	{ "extcsd", required_argument, NULL, 2 },
+	{ "size_mb", required_argument, NULL, 2 },
 	{ "fuses", no_argument, NULL, 1 },
 	{ "uid", no_argument, NULL, 1 },
 	{ "lock", no_argument, NULL, 1 },
@@ -772,9 +773,11 @@ void parse_cmdline(int argc, char **argv, cmdopts_t *cmdopts)
 	void (*p_func)(cmdopts_t *) = NULL;
 
 	memset(cmdopts, 0, sizeof(cmdopts_t));
-	long_options[7].flag = &cmdopts->filter_fuses;
-	long_options[8].flag = &cmdopts->filter_uid;
-	long_options[9].flag = &cmdopts->filter_locks;
+	/* fuses/uid/lock sit right after the -o value group; their indices
+	 * shift down by one with every -o group insertion. */
+	long_options[8].flag = &cmdopts->filter_fuses;
+	long_options[9].flag = &cmdopts->filter_uid;
+	long_options[10].flag = &cmdopts->filter_locks;
 	while ((c = getopt_long(argc, argv,
 				"lL:q:Qkd:ea:zEbBTuPvxyr:w:m:p:c:o:iIsSVhDtf:F:",
 				long_options, NULL)) != -1) {
@@ -1193,6 +1196,17 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 				handle->cmdopts->emmc_extcsd_set = 1;
 				break;
 			}
+			case 7: /* size_mb=<MiB> (T48 eMMC) */
+				errno = 0;
+				v = strtoul(optarg, &p_end, 0);
+				if ((p_end == optarg) || errno || !v) {
+					fprintf(stderr,
+						"Invalid size_mb value '%s'\n",
+						optarg);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_size_mb = (uint32_t)v;
+				break;
 			default:
 				return EXIT_FAILURE;
 			}
@@ -1253,6 +1267,17 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 				}
 				handle->cmdopts->emmc_extcsd_value = (uint8_t)v;
 				handle->cmdopts->emmc_extcsd_set = 1;
+			} else if (!strcasecmp(option, "size_mb")) {
+				/* T48 eMMC: operate on the first N MiB only. */
+				errno = 0;
+				v = strtoul(value, &p_end, 0);
+				if (p_end == value || errno || !v) {
+					fprintf(stderr,
+						"Invalid size_mb value '%s'\n",
+						value);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_size_mb = (uint32_t)v;
 			} else if (!strcasecmp(option, "vpp")) {
 				if (set_parameter(handle, value,
 						  &device->voltages.vpp,
