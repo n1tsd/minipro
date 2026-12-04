@@ -29,8 +29,11 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-zlib
 
-      - name: Build
-        run: make
+      - name: Build (static, no MSYS2 runtime DLLs)
+        run: make LDFLAGS="-static"
+
+      - name: Check runtime dependencies
+        run: ldd minipro.exe
 
       - name: Smoke test (no hardware needed)
         run: |
