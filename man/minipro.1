@@ -187,6 +187,13 @@ environment variable.
 Set I2C slave address for 24C devices (T76 only).
 .br
 Value is a hexadecimal number (e.g., 0xA0).
+.TP
+.B -o extcsd=<index>:<value>,  --extcsd <index>:<value>
+Write one EXT_CSD register byte on a T48 eMMC part and verify the
+readback (one-shot; the command exits afterwards). Useful e.g. for
+EXT_CSD[179] PARTITION_CONFIG / BOOT_PARTITION_ENABLE. Indices are
+limited to 0..255 (CMD6 byte mode); values 0..255. Both accept decimal
+or 0x-prefixed hexadecimal.
 .RE
 
 .TP

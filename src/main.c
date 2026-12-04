@@ -34,6 +34,7 @@
 #include "ihex.h"
 #include "srec.h"
 #include "minipro.h"
+#include "t48.h"
 #include "version.h"
 
 #ifdef _WIN32
@@ -61,6 +62,7 @@ static struct option long_options[] = {
 	{ "vcc", required_argument, NULL, 2 },
 	{ "spi_clock", required_argument, NULL, 2 },
 	{ "address", required_argument, NULL, 2 },
+	{ "extcsd", required_argument, NULL, 2 },
 	{ "fuses", no_argument, NULL, 1 },
 	{ "uid", no_argument, NULL, 1 },
 	{ "lock", no_argument, NULL, 1 },
@@ -770,9 +772,9 @@ void parse_cmdline(int argc, char **argv, cmdopts_t *cmdopts)
 	void (*p_func)(cmdopts_t *) = NULL;
 
 	memset(cmdopts, 0, sizeof(cmdopts_t));
-	long_options[6].flag = &cmdopts->filter_fuses;
-	long_options[7].flag = &cmdopts->filter_uid;
-	long_options[8].flag = &cmdopts->filter_locks;
+	long_options[7].flag = &cmdopts->filter_fuses;
+	long_options[8].flag = &cmdopts->filter_uid;
+	long_options[9].flag = &cmdopts->filter_locks;
 	while ((c = getopt_long(argc, argv,
 				"lL:q:Qkd:ea:zEbBTuPvxyr:w:m:p:c:o:iIsSVhDtf:F:",
 				long_options, NULL)) != -1) {
@@ -1159,6 +1161,38 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 					return EXIT_FAILURE;
 				device->i2c_address = (uint8_t)v;
 				break;
+			case 6: /* extcsd=<index>:<value> (T48 eMMC) */
+			{
+				char *sep = strchr(optarg, ':');
+				if (!sep)
+					sep = strchr(optarg, '=');
+				if (!sep || sep == optarg || !sep[1]) {
+					fprintf(stderr,
+						"Invalid extcsd= syntax (use -o extcsd=<index>:<value>)\n");
+					return EXIT_FAILURE;
+				}
+				*sep = '\0';
+				errno = 0;
+				v = strtoul(optarg, &p_end, 0);
+				if (p_end == optarg || errno || v > 255) {
+					fprintf(stderr,
+						"Invalid EXT_CSD index '%s' (0..255)\n",
+						optarg);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_extcsd_index = (uint16_t)v;
+				errno = 0;
+				v = strtoul(sep + 1, &p_end, 0);
+				if (p_end == sep + 1 || errno || v > 255) {
+					fprintf(stderr,
+						"Invalid EXT_CSD value '%s' (0..255)\n",
+						sep + 1);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_extcsd_value = (uint8_t)v;
+				handle->cmdopts->emmc_extcsd_set = 1;
+				break;
+			}
 			default:
 				return EXIT_FAILURE;
 			}
@@ -1189,6 +1223,36 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 					return EXIT_FAILURE;
 				device->i2c_address = (uint8_t)v;
 				handle->cmdopts->set_i2c_addr = 1;
+			} else if (!strcasecmp(option, "extcsd")) {
+				/* T48 eMMC one-shot EXT_CSD byte write:
+				 * -o extcsd=<index>:<value> (or '='). */
+				char *sep = strpbrk(value, ":=");
+				if (!sep || sep == value || !sep[1]) {
+					fprintf(stderr,
+						"Invalid extcsd= syntax (use -o extcsd=<index>:<value>)\n");
+					return EXIT_FAILURE;
+				}
+				*sep = '\0';
+				errno = 0;
+				v = strtoul(value, &p_end, 0);
+				if (p_end == value || errno || v > 255) {
+					fprintf(stderr,
+						"Invalid EXT_CSD index '%s' (0..255)\n",
+						value);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_extcsd_index =
+					(uint16_t)v;
+				errno = 0;
+				v = strtoul(sep + 1, &p_end, 0);
+				if (p_end == sep + 1 || errno || v > 255) {
+					fprintf(stderr,
+						"Invalid EXT_CSD value '%s' (0..255)\n",
+						sep + 1);
+					return EXIT_FAILURE;
+				}
+				handle->cmdopts->emmc_extcsd_value = (uint8_t)v;
+				handle->cmdopts->emmc_extcsd_set = 1;
 			} else if (!strcasecmp(option, "vpp")) {
 				if (set_parameter(handle, value,
 						  &device->voltages.vpp,
@@ -3138,7 +3202,11 @@ static int t48_emmc_stream_verify(minipro_handle_t *handle)
 			return EXIT_FAILURE;
 		}
 		if (blank_mode) {
-			uint8_t blank = handle->device->blank_value;
+			/* Erased-memory content per EXT_CSD[181] (0xFF or
+			 * 0x00); falls back to the DB blank value. */
+			uint8_t blank = handle->emmc_erased_byte ?
+						handle->emmc_erased_byte :
+						handle->device->blank_value;
 			for (i = 0; i < n; i++)
 				if (cbuf[i] != blank) {
 					progress_status(NULL, 0, 1);
@@ -3200,7 +3268,10 @@ static int t48_emmc_stream_write(minipro_handle_t *handle)
 		}
 		file_size = st.st_size;
 	}
-	if (file_size && file_size > t76_code_size(handle)) {
+	/* The driver pads the final chunk up to 16 KiB, so the chunk-rounded
+	 * image size must fit the partition (mirrors the reference tool). */
+	if (file_size &&
+	    ((file_size + 0x3fff) & ~(size_t)0x3fff) > t76_code_size(handle)) {
 		if (!handle->cmdopts->size_error) {
 			fprintf(stderr,
 				"Incorrect file size: %zu (partition is %zu bytes, use -s to ignore)\n",
@@ -3903,6 +3974,27 @@ int main(int argc, char **argv)
 			minipro_close(handle);
 			return EXIT_FAILURE;
 		}
+	}
+
+	/* One-shot EXT_CSD byte write (T48 eMMC only):
+	 * -o extcsd=<index>:<value>, e.g. BOOT_PARTITION_ENABLE in
+	 * EXT_CSD[179]. Performed before (and independent of) any other
+	 * action, then exits. */
+	if (handle->cmdopts->emmc_extcsd_set) {
+		int ret;
+		if (handle->version != MP_T48 ||
+		    device->protocol_id != IC2_ALG_EMMC) {
+			fprintf(stderr,
+				"-o extcsd= is only supported for T48 eMMC devices.\n");
+			minipro_close(handle);
+			return EXIT_FAILURE;
+		}
+		ret = begin_transaction(handle) ||
+		      t48_emmc_extcsd_write(handle,
+					    handle->cmdopts->emmc_extcsd_index,
+					    handle->cmdopts->emmc_extcsd_value);
+		minipro_close(handle);
+		return ret ? EXIT_FAILURE : EXIT_SUCCESS;
 	}
 
 	/* Print programming options */

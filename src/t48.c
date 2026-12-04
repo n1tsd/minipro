@@ -72,6 +72,7 @@
 
 /* eMMC helpers, implemented below (used by the generic entry points). */
 static int t48_emmc_bring_up(minipro_handle_t *handle);
+static int t48_emmc_read_extcsd(minipro_handle_t *handle, uint8_t ext[512]);
 static int t48_emmc_read_block(minipro_handle_t *handle, data_set_t *ds);
 static int t48_emmc_write_block(minipro_handle_t *handle, data_set_t *ds);
 static int t48_emmc_erase_range(minipro_handle_t *handle, uint32_t start,
@@ -521,24 +522,52 @@ static int t48_emmc_is_18v(minipro_handle_t *handle)
 	return strstr(handle->device->name, "1.8V") != NULL;
 }
 
-/* CMD6 SWITCH through the 0x27 tunnel: EXT_CSD byte <index> := <value>
- * (mode 3 = write byte, 2 = clear). */
-static int t48_emmc_cmd6(minipro_handle_t *handle, uint8_t index,
-			 uint8_t value, uint8_t mode)
+/* Write one EXT_CSD byte through the CMD6 WRITE_BYTE tunnel (mode 3)
+ * and verify it by reading the register back, mirroring the vendor-tool
+ * flow (validated "27 00" acknowledgement, extended command timeout for
+ * slow switches, settle delay). CMD6 byte mode can only address indices
+ * 0..255; the upper half of EXT_CSD is read-only anyway. Useful e.g.
+ * for EXT_CSD[179] PARTITION_CONFIG / BOOT_PARTITION_ENABLE. */
+int t48_emmc_extcsd_write(minipro_handle_t *handle, uint16_t index,
+			  uint8_t value)
 {
 	uint8_t cmd[8] = { T48_EMMC_CMD_TUNNEL, 0x46, 0x00, 0x00,
-			   0x00,	      value,    index,	  mode };
-	uint8_t rsp[8];
+			   0x00,	      value,    0x00,	  0x03 };
+	uint8_t rsp[8], ext[512];
+	int rc;
 
-	if (msg_send(handle->usb_handle, cmd, sizeof(cmd)) ||
-	    msg_recv(handle->usb_handle, rsp, sizeof(rsp)))
+	if (index > 255) {
+		fprintf(stderr,
+			"EXT_CSD byte writes are limited to indices 0..255.\n");
+		return EXIT_FAILURE;
+	}
+	cmd[6] = (uint8_t)index;
+
+	/* Slow parts take seconds to apply a SWITCH; use the extended
+	 * command timeout, then restore. */
+	usb_set_pipe_timeout(handle->usb_handle, 0x81, 30000);
+	rc = msg_send(handle->usb_handle, cmd, sizeof(cmd)) ||
+	     msg_recv(handle->usb_handle, rsp, sizeof(rsp));
+	usb_set_pipe_timeout(handle->usb_handle, 0x81, 5000);
+	if (rc)
 		return EXIT_FAILURE;
 	if (rsp[0] != T48_EMMC_CMD_TUNNEL || rsp[1] != 0x00) {
-		fprintf(stderr, "eMMC CMD6 (index 0x%02x) failed: %02x %02x\n",
+		fprintf(stderr,
+			"eMMC CMD6 (EXT_CSD[%u]) failed: %02x %02x\n",
 			index, rsp[0], rsp[1]);
 		return EXIT_FAILURE;
 	}
-	t48_emmc_msleep(50);
+	t48_emmc_msleep(300); /* settle, as the reference flow does */
+
+	if (t48_emmc_read_extcsd(handle, ext))
+		return EXIT_FAILURE;
+	if (ext[index] != value) {
+		fprintf(stderr,
+			"EXT_CSD[%u] readback mismatch: wrote 0x%02x, read 0x%02x (field may be read-only or write-once).\n",
+			index, value, ext[index]);
+		return EXIT_FAILURE;
+	}
+	fprintf(stderr, "EXT_CSD[%u] = 0x%02x verified.\n", index, value);
 	return EXIT_SUCCESS;
 }
 
@@ -556,30 +585,40 @@ static int t48_emmc_read_extcsd(minipro_handle_t *handle, uint8_t ext[512])
 	return EXIT_SUCCESS;
 }
 
-/* The CMD6 SWITCH arguments selecting each hardware partition
- * (value for EXT_CSD[179] PARTITION_CONFIG, mode). */
+/* The CMD6 SWITCH frames selecting each hardware partition (value for
+ * EXT_CSD[179] PARTITION_CONFIG + mode byte: 0x01 for boot1/boot2/rpmb,
+ * 0x02 for user). The reference flow drains the 8-byte acknowledgement
+ * without validating it; only EXT_CSD byte writes check the status. */
 static int t48_emmc_select_partition(minipro_handle_t *handle)
 {
-	uint8_t value, mode;
+	uint8_t value, mode, rsp[8];
+	uint8_t cmd[8] = { T48_EMMC_CMD_TUNNEL, 0x46, 0x00, 0x00,
+			   0x00,	      0x00,    0xB3,	  0x00 };
 	switch (handle->cmdopts->emmc_partition) {
 	case EMMC_BOOT1:
 		value = 0x01;
-		mode = 0x03;
+		mode = 0x01;
 		break;
 	case EMMC_BOOT2:
 		value = 0x02;
-		mode = 0x03;
+		mode = 0x01;
 		break;
 	case EMMC_RPMB:
 		value = 0x03;
-		mode = 0x03;
+		mode = 0x01;
 		break;
 	default:
 		value = 0x07;
 		mode = 0x02;
 		break;
 	}
-	return t48_emmc_cmd6(handle, 0xB3, value, mode);
+	cmd[5] = value;
+	cmd[7] = mode;
+	if (msg_send(handle->usb_handle, cmd, sizeof(cmd)) ||
+	    msg_recv(handle->usb_handle, rsp, sizeof(rsp)))
+		return EXIT_FAILURE;
+	t48_emmc_msleep(50);
+	return EXIT_SUCCESS;
 }
 
 static int t48_emmc_bring_up(minipro_handle_t *handle)
@@ -705,6 +744,9 @@ static int t48_emmc_bring_up(minipro_handle_t *handle)
 		      ((uint32_t)ext[215] << 24);
 		boot_mult = ext[226];
 		rpmb_mult = ext[168];
+		/* EXT_CSD[181] bit 0: erased-memory content (0xFF when set,
+		 * 0x00 otherwise). Drives blank checks and write padding. */
+		handle->emmc_erased_byte = (ext[181] & 1) ? 0xFF : 0x00;
 		switch (handle->cmdopts->emmc_partition) {
 		case EMMC_BOOT1:
 		case EMMC_BOOT2:
@@ -760,25 +802,42 @@ static int t48_emmc_erase_wait_ready(minipro_handle_t *handle)
 	return 0;
 }
 
-/* Erase an LBA range [start, end) in 64 MiB commands. */
-static int t48_emmc_erase_range(minipro_handle_t *handle, uint32_t start,
-				uint32_t end)
+/* Erase the inclusive LBA range [first, last] in 64 MiB commands. Each
+ * command is preceded by an eraser-arming 0x27/0x4d setup and followed
+ * by an 8-byte acknowledgement, then the ready state is polled. */
+static int t48_emmc_erase_range(minipro_handle_t *handle, uint32_t first,
+				uint32_t last)
 {
-	uint32_t total = end - start, done = 0;
+	static const uint8_t arm[8] = { T48_EMMC_CMD_TUNNEL, 0x4d, 0x01,
+					0x00,		0x00,  0x00,
+					0x01,		0x00 };
+	uint32_t total = last - first + 1, done = 0;
+	uint8_t rsp[8], cmd[16];
 
 	while (done < total) {
 		uint32_t n = total - done;
-		uint8_t cmd[16] = { T48_ERASE, 0x00, 0x00, 0x00 };
+		uint32_t cur = first + done, end;
 		if (n > T48_EMMC_ERASE_SECTORS)
 			n = T48_EMMC_ERASE_SECTORS;
-		format_int(&cmd[4], start + done, 4, MP_LITTLE_ENDIAN);
-		format_int(&cmd[8], start + done + n, 4, MP_LITTLE_ENDIAN);
-		if (msg_send(handle->usb_handle, cmd, sizeof(cmd)))
+		end = cur + n - 1; /* inclusive, as the firmware expects */
+
+		if (msg_send(handle->usb_handle, (uint8_t *)arm,
+			     sizeof(arm)) ||
+		    msg_recv(handle->usb_handle, rsp, sizeof(rsp)))
 			return EXIT_FAILURE;
+
+		memset(cmd, 0x00, sizeof(cmd));
+		cmd[0] = T48_ERASE;
+		format_int(&cmd[4], cur, 4, MP_LITTLE_ENDIAN);
+		format_int(&cmd[8], end, 4, MP_LITTLE_ENDIAN);
+		if (msg_send(handle->usb_handle, cmd, sizeof(cmd)) ||
+		    msg_recv(handle->usb_handle, rsp, sizeof(rsp)))
+			return EXIT_FAILURE;
+
 		if (!t48_emmc_erase_wait_ready(handle)) {
 			fprintf(stderr,
-				"\neMMC erase timed out at LBA %u.\n",
-				start + done);
+				"\neMMC erase timed out at LBA %u..%u.\n",
+				cur, end);
 			return EXIT_FAILURE;
 		}
 		done += n;
@@ -894,10 +953,12 @@ static int t48_emmc_write_block(minipro_handle_t *handle, data_set_t *ds)
 	format_int(&hdr[12], T48_EMMC_CHUNK_SECTORS, 4, MP_LITTLE_ENDIAN);
 
 	/* The wire format is fixed 16 KiB chunks; pad a short final block
-	 * with the erased value. */
+	 * with the chip's erased value (0xFF or 0x00 per EXT_CSD[181]). */
 	if (ds->size < T48_EMMC_CHUNK_BYTES) {
 		memcpy(data, ds->data, ds->size);
-		memset(data + ds->size, 0xFF,
+		memset(data + ds->size,
+		       handle->emmc_erased_byte ? handle->emmc_erased_byte :
+						  0xFF,
 		       T48_EMMC_CHUNK_BYTES - ds->size);
 	} else {
 		memcpy(data, ds->data, T48_EMMC_CHUNK_BYTES);
@@ -1031,7 +1092,8 @@ int t48_erase(minipro_handle_t *handle, uint8_t num_fuses, uint8_t pld)
 		return bb_erase(handle);
 	}
 
-	/* eMMC: LBA-range erase of the whole selected partition. */
+	/* eMMC: LBA-range erase of the whole selected partition
+	 * (inclusive last LBA = sector count - 1). */
 	if (handle->device->protocol_id == IC2_ALG_EMMC) {
 		if (!handle->emmc_capacity) {
 			fprintf(stderr,
@@ -1040,7 +1102,7 @@ int t48_erase(minipro_handle_t *handle, uint8_t num_fuses, uint8_t pld)
 		}
 		return t48_emmc_erase_range(handle, 0,
 					    (uint32_t)(handle->emmc_capacity >>
-						       9));
+						       9) - 1);
 	}
 
 	uint8_t msg[64];

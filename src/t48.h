@@ -39,6 +39,8 @@ int t48_write_fuses(minipro_handle_t *handle, uint8_t type, size_t size,
 int t48_protect_off(minipro_handle_t *handle);
 int t48_protect_on(minipro_handle_t *handle);
 int t48_erase(minipro_handle_t *handle, uint8_t num_fuses, uint8_t pld);
+int t48_emmc_extcsd_write(minipro_handle_t *handle, uint16_t index,
+			  uint8_t value);
 int t48_write_jedec_row(minipro_handle_t *handle, jedec_set_t *js);
 int t48_read_jedec_row(minipro_handle_t *handle, jedec_set_t *js);
 int t48_logic_ic_test(minipro_handle_t *handle);

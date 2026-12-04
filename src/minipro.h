@@ -301,13 +301,17 @@ typedef struct cmdopts_s {
 		V_1V8 = 0,
 		V_3V3
 	} vopt;
-	/* T76 eMMC partition target (--partition). Default USER. */
+	/* T76/T48 eMMC partition target (--partition). Default USER. */
 	enum {
 		EMMC_USER = 0,
 		EMMC_BOOT1,
 		EMMC_BOOT2,
 		EMMC_RPMB
 	} emmc_partition;
+	/* T48 eMMC one-shot EXT_CSD byte write (-o extcsd=<index>:<value>). */
+	uint8_t emmc_extcsd_set;
+	uint16_t emmc_extcsd_index;
+	uint8_t emmc_extcsd_value;
 	uint8_t no_erase;
 	uint8_t protect_off;
 	uint8_t protect_on;
@@ -348,10 +352,16 @@ typedef struct minipro_handle {
 	void *usb_handle;
 	cmdopts_t *cmdopts;
 	uint8_t bitstream_uploaded;
-	/* T76 eMMC: real device capacity in bytes, read from EXT_CSD SEC_COUNT
-	 * during begin_transaction (0 = unknown / not eMMC). 64-bit because eMMC
-	 * parts exceed the uint32 code_memory_size range. */
+	/* T76/T48 eMMC: real device capacity in bytes, read from EXT_CSD
+	 * SEC_COUNT during begin_transaction (0 = unknown / not eMMC).
+	 * 64-bit because eMMC parts exceed the uint32 code_memory_size
+	 * range. */
 	uint64_t emmc_capacity;
+
+	/* T48 eMMC: erased-memory content (0xFF or 0x00) reported by
+	 * EXT_CSD[181] bit 0. Drives blank checks and the padding of short
+	 * final write chunks. */
+	uint8_t emmc_erased_byte;
 
 	int (*minipro_begin_transaction)(struct minipro_handle *);
 	int (*minipro_end_transaction)(struct minipro_handle *);
