@@ -313,6 +313,9 @@ typedef struct cmdopts_s {
 	/* T48 eMMC: limit all operations to the first N MiB of the selected
 	 * partition (-o size_mb=<MiB>; 0 = whole partition). */
 	uint32_t emmc_size_mb;
+	/* T48 eMMC read: drop trailing blank data (0x00/0xFF) from the
+	 * output file (-o trim=<0|1>; vendor "读取时,块尾部空数据丢弃"). */
+	uint8_t emmc_read_trim;
 	uint16_t emmc_extcsd_index;
 	uint8_t emmc_extcsd_value;
 	uint8_t no_erase;

@@ -28,6 +28,9 @@
 #include <sys/time.h>
 #include <getopt.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h> /* _chsize_s() for the eMMC read trim */
+#endif
 
 #include "database.h"
 #include "jedec.h"
@@ -64,6 +67,7 @@ static struct option long_options[] = {
 	{ "address", required_argument, NULL, 2 },
 	{ "extcsd", required_argument, NULL, 2 },
 	{ "size_mb", required_argument, NULL, 2 },
+	{ "trim", required_argument, NULL, 2 },
 	{ "fuses", no_argument, NULL, 1 },
 	{ "uid", no_argument, NULL, 1 },
 	{ "lock", no_argument, NULL, 1 },
@@ -775,9 +779,9 @@ void parse_cmdline(int argc, char **argv, cmdopts_t *cmdopts)
 	memset(cmdopts, 0, sizeof(cmdopts_t));
 	/* fuses/uid/lock sit right after the -o value group; their indices
 	 * shift down by one with every -o group insertion. */
-	long_options[8].flag = &cmdopts->filter_fuses;
-	long_options[9].flag = &cmdopts->filter_uid;
-	long_options[10].flag = &cmdopts->filter_locks;
+	long_options[9].flag = &cmdopts->filter_fuses;
+	long_options[10].flag = &cmdopts->filter_uid;
+	long_options[11].flag = &cmdopts->filter_locks;
 	while ((c = getopt_long(argc, argv,
 				"lL:q:Qkd:ea:zEbBTuPvxyr:w:m:p:c:o:iIsSVhDtf:F:",
 				long_options, NULL)) != -1) {
@@ -1207,6 +1211,22 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 				}
 				handle->cmdopts->emmc_size_mb = (uint32_t)v;
 				break;
+			case 8: /* trim=<0|1> (T48 eMMC read) */
+				if (!strcasecmp(optarg, "1") ||
+				    !strcasecmp(optarg, "on") ||
+				    !strcasecmp(optarg, "yes"))
+					handle->cmdopts->emmc_read_trim = 1;
+				else if (!strcasecmp(optarg, "0") ||
+					 !strcasecmp(optarg, "off") ||
+					 !strcasecmp(optarg, "no"))
+					handle->cmdopts->emmc_read_trim = 0;
+				else {
+					fprintf(stderr,
+						"Invalid trim value '%s' (use 0 or 1)\n",
+						optarg);
+					return EXIT_FAILURE;
+				}
+				break;
 			default:
 				return EXIT_FAILURE;
 			}
@@ -1278,6 +1298,22 @@ int parse_options(minipro_handle_t *handle, int argc, char **argv)
 					return EXIT_FAILURE;
 				}
 				handle->cmdopts->emmc_size_mb = (uint32_t)v;
+			} else if (!strcasecmp(option, "trim")) {
+				/* T48 eMMC read: drop trailing blank data. */
+				if (!strcasecmp(value, "1") ||
+				    !strcasecmp(value, "on") ||
+				    !strcasecmp(value, "yes"))
+					handle->cmdopts->emmc_read_trim = 1;
+				else if (!strcasecmp(value, "0") ||
+					 !strcasecmp(value, "off") ||
+					 !strcasecmp(value, "no"))
+					handle->cmdopts->emmc_read_trim = 0;
+				else {
+					fprintf(stderr,
+						"Invalid trim value '%s' (use 0 or 1)\n",
+						value);
+					return EXIT_FAILURE;
+				}
 			} else if (!strcasecmp(option, "vpp")) {
 				if (set_parameter(handle, value,
 						  &device->voltages.vpp,
@@ -1634,9 +1670,8 @@ int write_page_ram(minipro_handle_t *handle, uint8_t *buffer, uint8_t type,
 		if ((i + 1) * ds.size > size)
 			ds.size = size % ds.size;
 
-		/* Check blank skip is enabled. Disabled for the T48 eMMC
-		 * stream: the firmware expects the announced chunks to arrive
-		 * contiguously, and a skipped chunk would desync the batch. */
+		/* Check blank skip is enabled (the T48 eMMC stream implements
+		 * its own region-wise skip and never passes through here). */
 		uint8_t skip_write = handle->cmdopts->blank_skip &&
 			!(handle->version == MP_T48 &&
 			  handle->device->protocol_id == IC2_ALG_EMMC) &&
@@ -3180,6 +3215,14 @@ static int t48_emmc_stream_read(minipro_handle_t *handle)
 		return EXIT_FAILURE;
 	}
 
+	/* -o trim=1: vendor "读取时,块尾部空数据丢弃" - the output file is
+	 * truncated after the last byte that is neither 0x00 nor 0xFF (the
+	 * vendor counts both as blank); a fully blank chip yields an empty
+	 * file. */
+	uint64_t last_nonblank = 0;
+	int trimming = handle->cmdopts->emmc_read_trim &&
+		       !handle->cmdopts->is_pipe;
+
 	progress_status("Reading Code...  ", -1, 0);
 	while (done < size) {
 		size_t n = MIN(T48_EMMC_STREAM_CHUNK, size - done);
@@ -3192,11 +3235,40 @@ static int t48_emmc_stream_read(minipro_handle_t *handle)
 			fclose(file);
 			return EXIT_FAILURE;
 		}
+		if (trimming) {
+			size_t i = n;
+			while (i && (buffer[i - 1] == 0x00 ||
+				     buffer[i - 1] == 0xFF))
+				i--;
+			if (i)
+				last_nonblank = done + i;
+		}
 		done += n;
 		progress_status(NULL, done * 100 / size, 0);
 	}
 	progress_status(NULL, 0, 1);
 	free(buffer);
+
+	if (trimming && last_nonblank < done) {
+		fflush(file);
+#ifdef _WIN32
+		if (_chsize_s(fileno(file), (long)last_nonblank))
+#else
+		if (ftruncate(fileno(file), (off_t)last_nonblank))
+#endif
+		{
+			fprintf(stderr, "Failed to trim the output file.\n");
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		fprintf(stderr,
+			"Trimmed: %llu of %zu bytes were trailing blank data.\n",
+			(unsigned long long)(done - last_nonblank), done);
+	}
+	if (handle->cmdopts->emmc_read_trim &&
+	    handle->cmdopts->is_pipe)
+		fprintf(stderr,
+			"Note: -o trim has no effect when writing to a pipe.\n");
 	fclose(file);
 	return EXIT_SUCCESS;
 }
@@ -3364,6 +3436,17 @@ static int t48_emmc_stream_write(minipro_handle_t *handle)
 	}
 
 	progress_status("Writing Code...  ", -1, 0);
+	/* -B: vendor "跳过空白数据" - whole 16 KiB chunks equal to the
+	 * erased value (0xFF or 0x00 per EXT_CSD[181]) are not written.
+	 * Chunks must reach the firmware as contiguous runs, so the buffer
+	 * is written region-wise: every maximal run of non-blank chunks is
+	 * one announce sequence; blank chunks in between are skipped. */
+	int skip_blank = handle->cmdopts->blank_skip;
+	uint8_t erased = handle->emmc_erased_byte ? handle->emmc_erased_byte
+						  : 0xFF;
+	size_t skipped = 0;
+	uint32_t base_lba = 0;
+
 	for (;;) {
 		size_t want = file_size ?
 				      MIN(T48_EMMC_STREAM_CHUNK,
@@ -3380,9 +3463,61 @@ static int t48_emmc_stream_write(minipro_handle_t *handle)
 			fclose(file);
 			return EXIT_FAILURE;
 		}
+		base_lba = (uint32_t)(done >> 9);
 		done += br;
-		if (t48_emmc_rw_chunk(handle, buffer, br,
-				      (uint32_t)((done - br) >> 9), 1)) {
+
+		if (skip_blank) {
+			size_t nblk = br / 0x4000; /* full 16 KiB chunks */
+			size_t run = (size_t)-1, b;
+			for (b = 0; b <= nblk; b++) {
+				int blank = 1;
+				if (b < nblk) {
+					size_t i;
+					const uint8_t *p = buffer + b * 0x4000;
+					for (i = 0; i < 0x4000; i++)
+						if (p[i] != erased) {
+							blank = 0;
+							break;
+						}
+				}
+				/* b == nblk acts as a virtual blank block
+				 * that closes the last open run */
+				if (blank) {
+					if (run != (size_t)-1) {
+						if (t48_emmc_rw_chunk(
+							    handle,
+							    buffer + run * 0x4000,
+							    (b - run) * 0x4000,
+							    base_lba + (uint32_t)(run * 32),
+							    1)) {
+							free(buffer);
+							fclose(file);
+							return EXIT_FAILURE;
+						}
+						run = (size_t)-1;
+					}
+					if (b < nblk)
+						skipped += 0x4000;
+				} else if (run == (size_t)-1) {
+					run = b;
+				}
+			}
+			/* trailing partial block (< 16 KiB) is always
+			 * written, padded with the erased value */
+			if (br % 0x4000) {
+				size_t off = nblk * 0x4000;
+				if (t48_emmc_rw_chunk(handle, buffer + off,
+						      br - off,
+						      base_lba + (uint32_t)(
+								       nblk * 32),
+						      1)) {
+					free(buffer);
+					fclose(file);
+					return EXIT_FAILURE;
+				}
+			}
+		} else if (t48_emmc_rw_chunk(handle, buffer, br, base_lba,
+					     1)) {
 			free(buffer);
 			fclose(file);
 			return EXIT_FAILURE;
@@ -3395,7 +3530,8 @@ static int t48_emmc_stream_write(minipro_handle_t *handle)
 	progress_status(NULL, 0, 1);
 	free(buffer);
 	fclose(file);
-	fprintf(stderr, "Wrote %zu bytes.\n", done);
+	fprintf(stderr, "Wrote %zu bytes (%zu MiB blank skipped).\n", done,
+		skipped >> 20);
 
 	/* Streamed verify (regular files only; pipes cannot be re-read). */
 	if (handle->cmdopts->no_verify == 0) {

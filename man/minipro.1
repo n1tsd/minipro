@@ -199,6 +199,12 @@ or 0x-prefixed hexadecimal.
 Limit all eMMC operations (read/write/verify/erase/blank check) on a
 T48 to the first N MiB of the selected hardware partition. 0 or unset
 means the whole partition.
+.TP
+.B \-o trim=<0|1>,  \-\-trim <0|1>
+T48 eMMC reads: truncate the output file after the last byte that is
+neither 0x00 nor 0xFF (the vendor "drop trailing blank data on read").
+A fully blank partition yields an empty file. Default 0 (keep the full
+partition image).
 .RE
 
 .TP
