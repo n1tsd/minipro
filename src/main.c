@@ -3023,6 +3023,266 @@ static size_t t76_code_size(minipro_handle_t *handle)
 	return handle->device->code_memory_size;
 }
 
+/* T48 eMMC streaming I/O.
+ *
+ * eMMC parts run to multiple GiB, so the whole-capacity RAM buffers of
+ * read_page_file/write_page_file/verify_page_file do not work here (the
+ * malloc fails long before the USB layer is ever touched). Stream the
+ * CODE page (the only one that physically exists for eMMC; the DB data
+ * and user sections are placeholders) in 8 MiB chunks instead. */
+static int is_t48_emmc(minipro_handle_t *handle)
+{
+	return handle->version == MP_T48 &&
+	       handle->device->protocol_id == IC2_ALG_EMMC;
+}
+
+#define T48_EMMC_STREAM_CHUNK 0x800000 /* 8 MiB, multiple of 16 KiB */
+
+/* -r: chip -> file (raw BIN only). */
+static int t48_emmc_stream_read(minipro_handle_t *handle)
+{
+	size_t size = t76_code_size(handle), done = 0;
+	FILE *file = get_file(handle);
+	uint8_t *buffer;
+
+	if (!file)
+		return EXIT_FAILURE;
+	if (handle->cmdopts->format == IHEX ||
+	    handle->cmdopts->format == SREC) {
+		fprintf(stderr,
+			"eMMC: only the raw BIN format is supported for multi-GiB parts.\n");
+		fclose(file);
+		return EXIT_FAILURE;
+	}
+	buffer = malloc(T48_EMMC_STREAM_CHUNK);
+	if (!buffer) {
+		fprintf(stderr, "Out of memory!\n");
+		fclose(file);
+		return EXIT_FAILURE;
+	}
+
+	progress_status("Reading Code...  ", -1, 0);
+	while (done < size) {
+		size_t n = MIN(T48_EMMC_STREAM_CHUNK, size - done);
+		if (read_page_ram(handle, buffer, MP_CODE, n) ||
+		    fwrite(buffer, 1, n, file) != n) {
+			fprintf(stderr, "\nRead/Write error at offset %zu.\n",
+				done);
+			free(buffer);
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		done += n;
+		progress_status(NULL, done * 100 / size, 0);
+	}
+	progress_status(NULL, 0, 1);
+	free(buffer);
+	fclose(file);
+	return EXIT_SUCCESS;
+}
+
+/* -m (filename set) / -b (filename NULL): streamed compare or blank scan. */
+static int t48_emmc_stream_verify(minipro_handle_t *handle)
+{
+	int blank_mode = (handle->cmdopts->filename == NULL);
+	size_t size, done = 0;
+	FILE *file = NULL;
+	struct stat st = { 0 };
+	uint8_t *fbuf = NULL, *cbuf;
+
+	if (!blank_mode) {
+		file = fopen(handle->cmdopts->filename, "rb");
+		if (!file || stat(handle->cmdopts->filename, &st)) {
+			fprintf(stderr,
+				"Could not open file %s for reading.\n",
+				handle->cmdopts->filename);
+			if (file)
+				fclose(file);
+			return EXIT_FAILURE;
+		}
+		if ((size_t)st.st_size > t76_code_size(handle)) {
+			fprintf(stderr,
+				"File (%lld bytes) is larger than the eMMC partition (%zu bytes).\n",
+				(long long)st.st_size, t76_code_size(handle));
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		size = st.st_size;
+		fbuf = malloc(T48_EMMC_STREAM_CHUNK);
+		if (!fbuf) {
+			fprintf(stderr, "Out of memory!\n");
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+	} else
+		size = t76_code_size(handle);
+
+	cbuf = malloc(T48_EMMC_STREAM_CHUNK);
+	if (!cbuf) {
+		fprintf(stderr, "Out of memory!\n");
+		free(fbuf);
+		if (file)
+			fclose(file);
+		return EXIT_FAILURE;
+	}
+
+	progress_status(blank_mode ? "Blank check...  " : "Verifying Code...  ",
+			-1, 0);
+	while (done < size) {
+		size_t n = MIN(T48_EMMC_STREAM_CHUNK, size - done), i;
+		if (read_page_ram(handle, cbuf, MP_CODE, n)) {
+			free(cbuf);
+			free(fbuf);
+			if (file)
+				fclose(file);
+			return EXIT_FAILURE;
+		}
+		if (blank_mode) {
+			uint8_t blank = handle->device->blank_value;
+			for (i = 0; i < n; i++)
+				if (cbuf[i] != blank) {
+					progress_status(NULL, 0, 1);
+					fprintf(stderr,
+						"Code area is not blank at address 0x%08llX (0x%02X).\n",
+						(unsigned long long)(done + i),
+						cbuf[i]);
+					free(cbuf);
+					return EXIT_FAILURE;
+				}
+		} else {
+			if (fread(fbuf, 1, n, file) != n ||
+			    memcmp(fbuf, cbuf, n)) {
+				for (i = 0; i < n && fbuf[i] == cbuf[i]; i++)
+					;
+				progress_status(NULL, 0, 1);
+				fprintf(stderr,
+					"Verification failed at address 0x%08llX: File=0x%02X, Device=0x%02X\n",
+					(unsigned long long)(done + i),
+					fbuf[i], cbuf[i]);
+				free(cbuf);
+				free(fbuf);
+				fclose(file);
+				return EXIT_FAILURE;
+			}
+		}
+		done += n;
+		progress_status(NULL, done * 100 / size, 0);
+	}
+	progress_status(NULL, 0, 1);
+	free(cbuf);
+	free(fbuf);
+	if (file)
+		fclose(file);
+	fprintf(stderr, blank_mode ? "Code memory section is blank.\n"
+				   : "Verification OK\n");
+	return EXIT_SUCCESS;
+}
+
+/* -w: file -> chip, with erase and optional streamed verify. */
+static int t48_emmc_stream_write(minipro_handle_t *handle)
+{
+	FILE *file;
+	struct stat st = { 0 };
+	size_t file_size = 0, done = 0;
+	uint8_t *buffer;
+
+	if (handle->cmdopts->is_pipe)
+		file = stdin;
+	else {
+		file = fopen(handle->cmdopts->filename, "rb");
+		if (!file || stat(handle->cmdopts->filename, &st)) {
+			fprintf(stderr,
+				"Could not open file %s for reading.\n",
+				handle->cmdopts->filename);
+			if (file)
+				fclose(file);
+			return EXIT_FAILURE;
+		}
+		file_size = st.st_size;
+	}
+	if (file_size && file_size > t76_code_size(handle)) {
+		if (!handle->cmdopts->size_error) {
+			fprintf(stderr,
+				"Incorrect file size: %zu (partition is %zu bytes, use -s to ignore)\n",
+				file_size, t76_code_size(handle));
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		if (handle->cmdopts->size_nowarn == 0)
+			fprintf(stderr,
+				"Warning: Incorrect file size: %zu (partition is %zu bytes)\n",
+				file_size, t76_code_size(handle));
+		file_size = t76_code_size(handle);
+	}
+
+	buffer = malloc(T48_EMMC_STREAM_CHUNK);
+	if (!buffer) {
+		fprintf(stderr, "Out of memory!\n");
+		fclose(file);
+		return EXIT_FAILURE;
+	}
+
+	/* Erase the partition first (unless -e), then restart the
+	 * transaction to re-run the eMMC bring-up after the erase. */
+	if (erase_device(handle)) {
+		free(buffer);
+		fclose(file);
+		return EXIT_FAILURE;
+	}
+	if (minipro_end_transaction(handle) || begin_transaction(handle)) {
+		free(buffer);
+		fclose(file);
+		return EXIT_FAILURE;
+	}
+
+	progress_status("Writing Code...  ", -1, 0);
+	for (;;) {
+		size_t want = file_size ?
+				      MIN(T48_EMMC_STREAM_CHUNK,
+					  file_size - done) :
+				      T48_EMMC_STREAM_CHUNK;
+		size_t br = fread(buffer, 1, want, file);
+		if (!br)
+			break; /* EOF (pipes and regular files) */
+		if (br < want && file_size) {
+			fprintf(stderr,
+				"\nFile changed or truncated at offset %zu.\n",
+				done);
+			free(buffer);
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		done += br;
+		if (write_page_ram(handle, buffer, MP_CODE, br)) {
+			free(buffer);
+			fclose(file);
+			return EXIT_FAILURE;
+		}
+		progress_status(NULL, file_size ? done * 100 / file_size : 0,
+				0);
+		if (!file_size && br < want)
+			break; /* final partial chunk from a pipe */
+	}
+	progress_status(NULL, 0, 1);
+	free(buffer);
+	fclose(file);
+	fprintf(stderr, "Wrote %zu bytes.\n", done);
+
+	/* Streamed verify (regular files only; pipes cannot be re-read). */
+	if (handle->cmdopts->no_verify == 0) {
+		if (handle->cmdopts->is_pipe)
+			fprintf(stderr,
+				"Skipping verify: input was a pipe.\n");
+		else {
+			if (minipro_end_transaction(handle) ||
+			    begin_transaction(handle))
+				return EXIT_FAILURE;
+			return t48_emmc_stream_verify(handle);
+		}
+	}
+	return EXIT_SUCCESS;
+}
+
 /* Higher-level logic */
 int action_read(minipro_handle_t *handle)
 {
@@ -3067,6 +3327,11 @@ int action_read(minipro_handle_t *handle)
 		free(jedec.fuses);
 		return ret;
 	}
+
+	/* T48 eMMC: streamed multi-GiB CODE-page dump; the (placeholder)
+	 * data/user/config sections do not exist for eMMC parts. */
+	if (is_t48_emmc(handle))
+		return t48_emmc_stream_read(handle);
 
 	/* No PLD */
 	char *base = handle->cmdopts->filename;
@@ -3315,6 +3580,11 @@ int action_write(minipro_handle_t *handle)
 		if (begin_transaction(handle))
 			return EXIT_FAILURE;
 
+		/* T48 eMMC: streamed write path (erase -> write -> verify),
+		 * CODE page only. */
+		if (is_t48_emmc(handle))
+			return t48_emmc_stream_write(handle);
+
 		/* Write specified page(s) */
 		switch (handle->cmdopts->page) {
 		case UNSPECIFIED:
@@ -3449,6 +3719,9 @@ int action_verify(minipro_handle_t *handle)
 		    handle->cmdopts->page == CODE) {
 			if (begin_transaction(handle))
 				return EXIT_FAILURE;
+			/* T48 eMMC: streamed verify / blank check, CODE only. */
+			if (is_t48_emmc(handle))
+				return t48_emmc_stream_verify(handle);
 			if (verify_page_file(handle, MP_CODE,
 					     t76_code_size(handle)))
 				ret = EXIT_FAILURE;
