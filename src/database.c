@@ -260,7 +260,7 @@ static const parameters_t t76_spi_clock_2[] =
 
 /* Default SPI clock frequency defines. */
 #define DEFAULT_T48_SPI_CLOCK    0x01 /*  8 MHz */
-#define DEFAULT_T48_EMMC_CLOCK   0x00 /*  8 MHz (eMMC selector) */
+#define DEFAULT_T48_EMMC_CLOCK   0x03 /* 20 MHz (eMMC selector) */
 #define DEFAULT_T56_SPI_CLOCK    0x01 /* 16 MHz */
 #define DEFAULT_T76_SPI_CLOCK_1  0x02 /* 16 MHz */
 #define DEFAULT_T76_SPI_CLOCK_2  0x01 /*  1 MHz */
