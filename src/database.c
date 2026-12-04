@@ -231,6 +231,14 @@ static const parameters_t t48_spi_clock[] =
 	         { "30", 0x03 }, {NULL, 0x00}
        };
 
+/* T48 eMMC bus clock (selector byte of the 0x21/0x05/0x06 commands,
+ * RE'd from XGPro captures; differs from the SPI NOR selectors). */
+static const parameters_t t48_emmc_clock[] =
+       {
+	         { "8", 0x00 }, { "16", 0x02 }, { "20", 0x03 },
+	         { "30", 0x04 }, {NULL, 0x00}
+       };
+
 static const parameters_t t56_spi_clock[] =
 	   {
 	         { "8", 0x00 }, { "16", 0x01 }, { "25", 0x02 },
@@ -252,6 +260,7 @@ static const parameters_t t76_spi_clock_2[] =
 
 /* Default SPI clock frequency defines. */
 #define DEFAULT_T48_SPI_CLOCK    0x01 /*  8 MHz */
+#define DEFAULT_T48_EMMC_CLOCK   0x00 /*  8 MHz (eMMC selector) */
 #define DEFAULT_T56_SPI_CLOCK    0x01 /* 16 MHz */
 #define DEFAULT_T76_SPI_CLOCK_1  0x02 /* 16 MHz */
 #define DEFAULT_T76_SPI_CLOCK_2  0x01 /*  1 MHz */
@@ -790,6 +799,12 @@ static int load_mem_device(db_data_t *db_data, const char *xml_device,
 		    device->protocol_id == IC2_ALG_AT45D) {
 			device->flags.can_adjust_clock = 1;
 		}
+		/* The T48 eMMC flow honors -o spi_clock with its own selector
+		 * table (8/16/20/30 MHz). */
+		if (db_data->prog_version == MP_T48 &&
+		    device->protocol_id == IC2_ALG_EMMC) {
+			device->flags.can_adjust_clock = 1;
+		}
 		if (db_data->prog_version == MP_T76 &&
 		    device->protocol_id == IC2_ALG_IIC24C) {
 			device->flags.can_adjust_address = 1;
@@ -817,8 +832,13 @@ static int load_mem_device(db_data_t *db_data, const char *xml_device,
 		device->vpp_table = xg_vpp_voltages;
 		device->bb_vcc_table = t48_bb_vcc_voltages;
 		device->bb_vpp_table = t48_bb_vpp_voltages;
-		device->spi_clock_table = t48_spi_clock;
-		device->spi_clock = DEFAULT_T48_SPI_CLOCK;
+		if (device->protocol_id == IC2_ALG_EMMC) {
+			device->spi_clock_table = t48_emmc_clock;
+			device->spi_clock = DEFAULT_T48_EMMC_CLOCK;
+		} else {
+			device->spi_clock_table = t48_spi_clock;
+			device->spi_clock = DEFAULT_T48_SPI_CLOCK;
+		}
 		break;
 	case MP_T56:
 		device->vcc_table = xg_vcc_voltages;

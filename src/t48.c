@@ -643,10 +643,17 @@ static int t48_emmc_bring_up(minipro_handle_t *handle)
 			return EXIT_FAILURE;
 	}
 
-	/* Bus mode at the conservative 8 MHz (selector 0x00). Slow chips can
-	 * take seconds to answer, hence the extended pipe timeout. */
+	/* Bus mode at the selected clock (default 8 MHz, the conservative
+	 * choice; -o spi_clock=8/16/20/30 overrides). Slow chips can take
+	 * seconds to answer, hence the extended pipe timeout. */
 	{
-		uint8_t bm[8] = { T48_EMMC_BUS_MODE, 0x00, 0, 0, 0, 0, 0, 0 };
+		uint8_t bm[8] = { T48_EMMC_BUS_MODE,
+				  device->spi_clock, 0, 0, 0, 0, 0, 0 };
+		if (device->spi_clock == 0x04 && !is_18v) {
+			fprintf(stderr,
+				"30 MHz eMMC operation requires VCCQ 1.8 V: select a *_1.8V entry.\n");
+			return EXIT_FAILURE;
+		}
 		usb_set_pipe_timeout(handle->usb_handle, 0x81, 30000);
 		int rc = msg_send(handle->usb_handle, bm, sizeof(bm)) ||
 			 msg_recv(handle->usb_handle, rsp, 8);
@@ -662,9 +669,10 @@ static int t48_emmc_bring_up(minipro_handle_t *handle)
 	}
 	t48_emmc_msleep(100);
 
-	/* Wake the chip and read CID / CSD. */
+	/* Wake the chip and read CID / CSD (same clock selector byte). */
 	{
-		uint8_t wake[8] = { T48_READID, 0x00, 0, 0, 0, 0, 0, 0 };
+		uint8_t wake[8] = { T48_READID, device->spi_clock,
+				    0, 0, 0, 0, 0, 0 };
 		if (msg_send(handle->usb_handle, wake, sizeof(wake)) ||
 		    msg_recv(handle->usb_handle, rsp, 32))
 			return EXIT_FAILURE;
